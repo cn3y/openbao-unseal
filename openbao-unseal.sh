@@ -1,454 +1,232 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# openbao-unseal – unseal OpenBao pods through a kubectl port-forward per pod.
+#
+# - TLS is verified: curl talks to the pod under its in-cluster name
+#   (openbao-N.openbao-internal.<ns>.svc.cluster.local, a SAN of the pod
+#   certificate) and is routed to the local port-forward with --connect-to.
+# - Unseal keys go to curl on stdin, never on a command line, never to disk.
+# - The key threshold is read from the pod, not assumed.
+# - A failure on one pod does not stop the others.
+# Runs with the bash 3.2 that ships with macOS.
 set -euo pipefail
+umask 077
 
-# =============================================================================
-# CONFIGURATION
-# =============================================================================
-AGE_KEY_FILE="${HOME}/.age/openbao-key.txt"
-ENCRYPTED_FILE="${HOME}/.openbao/openbao-init.json.age"
-NAMESPACE="openbao"
-OPENBAO_POD_LABEL="app.kubernetes.io/name=openbao"
-LOCAL_PORT=8200
+# ---------------------------------------------------------------------------
+# Defaults (override via environment or options)
+# ---------------------------------------------------------------------------
+NAMESPACE="${OPENBAO_NAMESPACE:-openbao}"
+SELECTOR="${OPENBAO_SELECTOR:-app.kubernetes.io/name=openbao,component=server}"
+INTERNAL_SVC="${OPENBAO_INTERNAL_SVC:-openbao-internal}"
+IDENTITY="${OPENBAO_UNSEAL_IDENTITY:-$HOME/.age/openbao-identity.age}"
+KEYS_FILE="${OPENBAO_UNSEAL_KEYS:-$HOME/.openbao/unseal-keys.age}"
+CACERT="${OPENBAO_UNSEAL_CACERT:-}"
+TIMEOUT="${OPENBAO_UNSEAL_TIMEOUT:-10}"
+MODE=unseal   # unseal | status
 
-# Default values for optional parameters
-DRY_RUN=false
-DEBUG=false
-TIMEOUT=30
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+if [[ -t 2 ]]; then R=$'\033[31m' G=$'\033[32m' Y=$'\033[33m' B=$'\033[1m' N=$'\033[0m'; else R='' G='' Y='' B='' N=''; fi
+info() { printf '%s\n' "$*" >&2; }
+ok()   { printf '%s✓%s %s\n' "$G" "$N" "$*" >&2; }
+warn() { printf '%s!%s %s\n' "$Y" "$N" "$*" >&2; }
+fail() { printf '%s✗%s %s\n' "$R" "$N" "$*" >&2; }
+die()  { fail "$*"; exit 2; }
 
-# =============================================================================
-# LOGGING FUNCTIONS
-# =============================================================================
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
-
-log_info() { echo -e "${GREEN}[INFO]${NC} $1" >&2; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $1" >&2; }
-log_error() { echo -e "${RED}[ERROR]${NC} $1" >&2; exit 1; }
-log_debug() { 
-    if $DEBUG; then
-        echo -e "${BLUE}[DEBUG]${NC} $1" >&2
-    fi
-}
-log_dry() { echo -e "${BLUE}[DRY-RUN]${NC} $1" >&2; }
-
-# =============================================================================
-# UTILITY FUNCTIONS
-# =============================================================================
-
-# Help function
 usage() {
-    cat >&2 <<EOF
-OpenBao Unseal Script
+  cat >&2 <<EOF
+Usage: $(basename "$0") [options] [POD ...]
 
-Usage: 
-    $(basename $0) [OPTIONS] [POD_NAME...]
-    
-Arguments:
-    POD_NAME    Optional: One or more pod names (e.g. openbao-0 openbao-1)
-                Without specification: All OpenBao pods will be processed
+Unseals the given OpenBao pods (default: all pods matching
+"$SELECTOR" in namespace "$NAMESPACE").
 
 Options:
-    -h, --help              Show this help
-    -l, --list              List all available pods and show status
-    -d, --dry-run           Simulation - no actual unseal operations
-    -t, --timeout SECS      Timeout for operations in seconds (default: 30)
-    --debug                 Enable debug output
+  -s, --status         Only show the seal status, decrypt nothing
+  -i, --identity FILE  age identity (default: $IDENTITY)
+  -k, --keys FILE      age-encrypted unseal keys (default: $KEYS_FILE)
+      --cacert FILE    CA that signed the OpenBao certificate (default: system trust store)
+  -n, --namespace NS   Namespace (default: $NAMESPACE)
+  -t, --timeout SECS   Per-request timeout (default: $TIMEOUT)
+  -h, --help           Show this help
 
-Examples:
-    $(basename $0)                          # Unseal all pods
-    $(basename $0) openbao-0                # Unseal only openbao-0
-    $(basename $0) openbao-0 openbao-2      # Multiple specific pods
-    $(basename $0) --dry-run                # Simulate all pods
-    $(basename $0) --timeout 60 openbao-0   # With longer timeout
-    $(basename $0) --debug                  # Enable debug output
-    $(basename $0) -d -t 45 --debug         # Dry-run with custom timeout and debug
-    
+Key file: age-encrypted, either one base64 unseal key per line or the JSON
+from "bao operator init -format=json" (only unseal_keys_b64 is read).
+
+Exit codes: 0 all pods unsealed, 1 at least one pod still sealed or
+unreachable, 2 usage or setup error.
 EOF
-    exit 0
+  exit "${1:-0}"
 }
 
-# Validate pod exists
-validate_pod() {
-    local POD=$1
-    kubectl get pod -n "$NAMESPACE" "$POD" >/dev/null 2>&1 || {
-        log_error "Pod '$POD' not found in namespace '$NAMESPACE'"
-    }
-}
-
-# =============================================================================
-# SECURITY FUNCTIONS
-# =============================================================================
-
-# Check and fix file permissions
-check_secure_permissions() {
-    local FILE=$1
-    local FILE_NAME=$(basename "$FILE")
-    
-    [[ ! -f "$FILE" ]] && return 0
-    
-    local CURRENT_PERMS=$(stat -c '%a' "$FILE" 2>/dev/null || stat -f '%A' "$FILE" 2>/dev/null)
-    
-    if [[ "$CURRENT_PERMS" == "600" ]] || [[ "$CURRENT_PERMS" == "400" ]]; then
-        log_debug "Permissions for $FILE_NAME are already secure ($CURRENT_PERMS)"
-        return 0
-    fi
-    
-    log_warn "Insecure permissions detected for $FILE_NAME"
-    log_warn "  Current: $CURRENT_PERMS (should be 600)"
-    log_warn "  File: $FILE"
-    log_info "Setting secure permissions (600) for $FILE_NAME..."
-    
-    if chmod 600 "$FILE" 2>/dev/null; then
-        local NEW_PERMS=$(stat -c '%a' "$FILE" 2>/dev/null || stat -f '%A' "$FILE" 2>/dev/null)
-        log_info "Successfully set permissions to $NEW_PERMS for $FILE_NAME ✓"
-        return 0
-    else
-        log_error "Failed to set secure permissions for $FILE_NAME"
-    fi
-}
-
-# Check directory permissions
-check_secure_directory() {
-    local DIR=$1
-    local DIR_NAME=$(basename "$DIR")
-    
-    [[ ! -d "$DIR" ]] && return 0
-    
-    local CURRENT_PERMS=$(stat -c '%a' "$DIR" 2>/dev/null || stat -f '%A' "$DIR" 2>/dev/null)
-    
-    if [[ "$CURRENT_PERMS" == "700" ]]; then
-        log_debug "Permissions for $DIR_NAME/ are already secure ($CURRENT_PERMS)"
-        return 0
-    fi
-    
-    log_warn "Directory permissions for $DIR_NAME/ should be 700 (currently: $CURRENT_PERMS)"
-    log_info "Setting secure permissions (700) for $DIR_NAME/..."
-    
-    if chmod 700 "$DIR" 2>/dev/null; then
-        local NEW_PERMS=$(stat -c '%a' "$DIR" 2>/dev/null || stat -f '%A' "$DIR" 2>/dev/null)
-        log_info "Successfully set permissions to $NEW_PERMS for $DIR_NAME/ ✓"
-    else
-        log_warn "Failed to set secure permissions for $DIR_NAME/ - continuing anyway"
-    fi
-    return 0
-}
-
-# =============================================================================
-# PORT-FORWARD FUNCTIONS
-# =============================================================================
-
-# Setup port-forward to specific pod and return PID
-setup_port_forward() {
-    local POD=$1
-    
-    if $DRY_RUN; then
-        echo "0"
-        return 0
-    fi
-    
-    log_debug "Setting up port-forward to pod $POD..."
-    
-    kubectl port-forward -n "$NAMESPACE" "pod/$POD" "$LOCAL_PORT:8200" >/dev/null 2>&1 &
-    local PF_PID=$!
-    
-    sleep 2
-    
-    if ! kill -0 $PF_PID 2>/dev/null; then
-        log_error "Port-forward to pod $POD could not be started"
-    fi
-    
-    if ! timeout 5 curl -sk "http://localhost:$LOCAL_PORT/v1/sys/seal-status" >/dev/null 2>&1; then
-        kill $PF_PID 2>/dev/null || true
-        wait $PF_PID 2>/dev/null || true
-        log_error "Port-forward established but cannot connect to OpenBao API on pod $POD"
-    fi
-    
-    echo "$PF_PID"
-}
-
-# Cleanup port-forward by PID
-cleanup_port_forward() {
-    local PF_PID=$1
-    
-    if [[ -z "$PF_PID" ]] || [[ "$PF_PID" == "0" ]]; then
-        return 0
-    fi
-    
-    if kill -0 $PF_PID 2>/dev/null; then
-        log_debug "Cleaning up port-forward (PID: $PF_PID)..."
-        kill $PF_PID 2>/dev/null || true
-        wait $PF_PID 2>/dev/null || true
-    fi
-}
-
-# =============================================================================
-# UNSEAL FUNCTIONS
-# =============================================================================
-
-# Process individual pod - check status and unseal if needed
-process_pod() {
-    local POD=$1
-    
-    log_info "Processing pod: $POD"
-    
-    # Check if pod is running
-    local POD_STATUS=$(kubectl get pod -n "$NAMESPACE" "$POD" -o jsonpath='{.status.phase}')
-    if [[ "$POD_STATUS" != "Running" ]]; then
-        log_warn "Pod $POD is not Running (status: $POD_STATUS) - skipping"
-        return 1
-    fi
-    
-    # Setup port-forward
-    local PF_PID=$(setup_port_forward "$POD")
-    
-    # Dry-run mode
-    if $DRY_RUN; then
-        log_dry "Would check sealed status of $POD..."
-        log_dry "Pod $POD would be unsealed ✓"
-        cleanup_port_forward "$PF_PID"
-        return 0
-    fi
-    
-    # Check sealed status
-    local SEALED=$(timeout ${TIMEOUT} curl -sk "http://localhost:$LOCAL_PORT/v1/sys/seal-status" 2>/dev/null | jq -r '.sealed')
-    
-    if [[ -z "$SEALED" ]]; then
-        cleanup_port_forward "$PF_PID"
-        log_error "Could not query sealed status of pod $POD"
-    fi
-    
-    # Already unsealed
-    if [[ "$SEALED" == "false" ]]; then
-        log_info "Pod $POD is already unsealed ✓"
-        cleanup_port_forward "$PF_PID"
-        return 0
-    fi
-    
-    # Need to unseal
-    log_warn "Pod $POD is sealed - starting unseal process..."
-    
-    local PROGRESS=0
-    while IFS= read -r KEY; do
-        ((PROGRESS++))
-        
-        local RESPONSE=$(timeout ${TIMEOUT} curl -sk -X POST "http://localhost:$LOCAL_PORT/v1/sys/unseal" \
-            -H "Content-Type: application/json" \
-            -d "{\"key\": \"$KEY\"}" 2>/dev/null)
-        
-        if [[ -z "$RESPONSE" ]]; then
-            cleanup_port_forward "$PF_PID"
-            log_error "No response from pod $POD when sending key $PROGRESS"
-        fi
-        
-        SEALED=$(echo "$RESPONSE" | jq -r '.sealed')
-        local PROGRESS_STATUS=$(echo "$RESPONSE" | jq -r '.progress')
-        local THRESHOLD=$(echo "$RESPONSE" | jq -r '.t')
-        
-        log_debug "  Key $PROGRESS/$THRESHOLD sent - progress: $PROGRESS_STATUS/$THRESHOLD"
-        
-        [[ "$SEALED" == "false" ]] && break
-    done <<< "$UNSEAL_KEYS"
-    
-    cleanup_port_forward "$PF_PID"
-    
-    if [[ "$SEALED" == "false" ]]; then
-        log_info "Pod $POD successfully unsealed ✓"
-        return 0
-    else
-        log_error "Pod $POD could not be unsealed"
-    fi
-}
-
-# =============================================================================
-# LIST PODS FUNCTION
-# =============================================================================
-
-list_pods() {
-    log_info "Available OpenBao pods:"
-    echo >&2
-    
-    local PODS=$(kubectl get pods -n "$NAMESPACE" -l "$OPENBAO_POD_LABEL" -o jsonpath='{.items[*].metadata.name}')
-    [[ -z "$PODS" ]] && log_error "No OpenBao pods found"
-    
-    printf "%-20s %-10s %-10s\n" "POD NAME" "STATUS" "SEALED" >&2
-    printf "%-20s %-10s %-10s\n" "--------" "------" "------" >&2
-    
-    for POD in $PODS; do
-        local POD_STATUS=$(kubectl get pod -n "$NAMESPACE" "$POD" -o jsonpath='{.status.phase}')
-        
-        if [[ "$POD_STATUS" == "Running" ]]; then
-            kubectl port-forward -n "$NAMESPACE" "pod/$POD" "$LOCAL_PORT:8200" >/dev/null 2>&1 &
-            local PF_PID=$!
-            sleep 2
-            
-            if kill -0 $PF_PID 2>/dev/null; then
-                local SEALED=$(timeout 5 curl -sk "http://localhost:$LOCAL_PORT/v1/sys/seal-status" 2>/dev/null | jq -r '.sealed')
-                
-                if [[ "$SEALED" == "false" ]]; then
-                    SEALED_COLOR="${GREEN}unsealed${NC}"
-                elif [[ "$SEALED" == "true" ]]; then
-                    SEALED_COLOR="${RED}sealed${NC}"
-                else
-                    SEALED_COLOR="${YELLOW}unknown${NC}"
-                fi
-            else
-                SEALED_COLOR="${YELLOW}unknown${NC}"
-            fi
-            
-            kill $PF_PID 2>/dev/null || true
-            wait $PF_PID 2>/dev/null || true
-        else
-            SEALED_COLOR="${YELLOW}n/a${NC}"
-        fi
-        
-        printf "%-20s %-10s " "$POD" "$POD_STATUS" >&2
-        echo -e "$SEALED_COLOR" >&2
-        
-        sleep 1
-    done
-    
-    exit 0
-}
-
-# =============================================================================
-# MAIN SCRIPT
-# =============================================================================
-
-# Argument parsing
-SPECIFIC_PODS=()
-
+# ---------------------------------------------------------------------------
+# Arguments and prerequisites
+# ---------------------------------------------------------------------------
+PODS=()
 while [[ $# -gt 0 ]]; do
-    case $1 in
-        -h|--help)
-            usage
-            ;;
-        -l|--list)
-            list_pods
-            ;;
-        -d|--dry-run)
-            DRY_RUN=true
-            log_info "DRY-RUN mode activated"
-            shift
-            ;;
-        --debug)
-            DEBUG=true
-            log_info "DEBUG mode activated"
-            shift
-            ;;
-        -t|--timeout)
-            TIMEOUT="$2"
-            [[ ! "$TIMEOUT" =~ ^[0-9]+$ ]] && log_error "Timeout must be a number"
-            log_info "Timeout set to ${TIMEOUT}s"
-            shift 2
-            ;;
-        -*)
-            log_error "Unknown option: $1 (use -h for help)"
-            ;;
-        *)
-            SPECIFIC_PODS+=("$1")
-            shift
-            ;;
-    esac
+  case $1 in
+    -s|--status)    MODE=status; shift ;;
+    -i|--identity)  IDENTITY=${2:?}; shift 2 ;;
+    -k|--keys)      KEYS_FILE=${2:?}; shift 2 ;;
+    --cacert)       CACERT=${2:?}; shift 2 ;;
+    -n|--namespace) NAMESPACE=${2:?}; shift 2 ;;
+    -t|--timeout)   TIMEOUT=${2:?}; shift 2 ;;
+    -h|--help)      usage 0 ;;
+    -*)             fail "Unknown option: $1"; usage 2 ;;
+    *)              PODS+=("$1"); shift ;;
+  esac
 done
+[[ "$TIMEOUT" =~ ^[0-9]+$ ]] || die "Timeout must be a whole number of seconds"
+for cmd in kubectl curl jq; do command -v "$cmd" >/dev/null || die "$cmd is not installed"; done
+[[ $MODE == status ]] || command -v age >/dev/null || die "age is not installed"
+[[ -z "$CACERT" || -r "$CACERT" ]] || die "CA file not readable: $CACERT"
 
-# Check dependencies
-command -v age >/dev/null 2>&1 || log_error "age not installed: sudo apt install age"
-command -v jq >/dev/null 2>&1 || log_error "jq not installed: sudo apt install jq"
-command -v timeout >/dev/null 2>&1 || log_error "timeout not installed (part of coreutils)"
+CONTEXT=$(kubectl config current-context 2>/dev/null) || die "No current kubectl context"
+info "${B}Context:${N} $CONTEXT  ${B}Namespace:${N} $NAMESPACE"
 
-# Check if files exist
-[[ -f "$AGE_KEY_FILE" ]] || log_error "Age key not found: $AGE_KEY_FILE"
-[[ -f "$ENCRYPTED_FILE" ]] || log_error "Encrypted file not found: $ENCRYPTED_FILE"
-
-# Security check
-log_info "Checking file permissions security..."
-echo >&2
-
-check_secure_directory "$(dirname "$AGE_KEY_FILE")"
-check_secure_directory "$(dirname "$ENCRYPTED_FILE")"
-check_secure_permissions "$AGE_KEY_FILE" || log_error "Cannot secure age key file permissions"
-check_secure_permissions "$ENCRYPTED_FILE" || log_error "Cannot secure encrypted file permissions"
-
-echo >&2
-log_info "File permissions security check completed ✓"
-echo >&2
-
-# Decrypt keys
-if $DRY_RUN; then
-    log_dry "Would decrypt unseal keys..."
-    UNSEAL_KEYS="dummy-key-1
-dummy-key-2
-dummy-key-3"
-    KEY_COUNT=3
-else
-    log_info "Decrypting unseal keys..."
-    UNSEAL_DATA=$(age -d -i "$AGE_KEY_FILE" "$ENCRYPTED_FILE" 2>/dev/null) || log_error "Decryption failed"
-    
-    UNSEAL_KEYS=$(echo "$UNSEAL_DATA" | jq -r '.unseal_keys_b64[:3][]')
-    KEY_COUNT=$(echo "$UNSEAL_KEYS" | wc -l)
-    
-    [[ $KEY_COUNT -lt 3 ]] && log_error "Not enough unseal keys found (required: 3, found: $KEY_COUNT)"
+if [[ ${#PODS[@]} -eq 0 ]]; then
+  # shellcheck disable=SC2207
+  PODS=($(kubectl get pods -n "$NAMESPACE" -l "$SELECTOR" -o jsonpath='{.items[*].metadata.name}'))
+  [[ ${#PODS[@]} -gt 0 ]] || die "No pods match $SELECTOR in $NAMESPACE"
 fi
 
-log_info "Using $KEY_COUNT unseal keys"
+# ---------------------------------------------------------------------------
+# Port-forward and HTTP helpers
+# ---------------------------------------------------------------------------
+PF_PID='' PF_LOG='' HOST='' PORT='' PLAIN='' s=''
+KEYS=()
 
-# Determine pod list
-if [[ ${#SPECIFIC_PODS[@]} -gt 0 ]]; then
-    log_info "Processing specific pods: ${SPECIFIC_PODS[*]}"
-    PODS=("${SPECIFIC_PODS[@]}")
-    
-    for POD in "${PODS[@]}"; do
-        validate_pod "$POD"
-    done
-else
-    log_info "Searching for all OpenBao pods..."
-    PODS_STRING=$(kubectl get pods -n "$NAMESPACE" -l "$OPENBAO_POD_LABEL" -o jsonpath='{.items[*].metadata.name}')
-    [[ -z "$PODS_STRING" ]] && log_error "No OpenBao pods found"
-    
-    read -ra PODS <<< "$PODS_STRING"
-    log_info "Found pods: ${PODS[*]}"
-fi
+stop_forward() {
+  if [[ -n "$PF_PID" ]]; then kill "$PF_PID" 2>/dev/null || true; wait "$PF_PID" 2>/dev/null || true; fi
+  [[ -n "$PF_LOG" ]] && rm -f "$PF_LOG"
+  PF_PID='' PF_LOG=''
+}
+cleanup() { stop_forward; KEYS=(); PLAIN=''; }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
 
-echo >&2
+# Starts a port-forward to a random local port; sets HOST and PORT.
+start_forward() {
+  local pod=$1 i
+  PF_LOG=$(mktemp)
+  kubectl port-forward -n "$NAMESPACE" "pod/$pod" ":8200" >"$PF_LOG" 2>&1 &
+  PF_PID=$!
+  for ((i = 0; i < 50; i++)); do
+    PORT=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$PF_LOG" | head -1)
+    [[ -n "$PORT" ]] && break
+    kill -0 "$PF_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  if [[ -z "$PORT" ]]; then
+    fail "$pod: port-forward failed: $(head -1 "$PF_LOG")"
+    stop_forward
+    return 1
+  fi
+  HOST="$pod.$INTERNAL_SVC.$NAMESPACE.svc.cluster.local"
+}
 
-# Counters
-TOTAL=${#PODS[@]}
-SUCCESS=0
-FAILED=0
-SKIPPED=0
+# curl against the pod's in-cluster name, routed to the port-forward.
+bao() {
+  local path=$1; shift
+  local opts=(--silent --show-error --fail-with-body --max-time "$TIMEOUT"
+              --connect-to "$HOST:8200:127.0.0.1:$PORT")
+  [[ -n "$CACERT" ]] && opts+=(--cacert "$CACERT")
+  curl "${opts[@]}" "$@" "https://$HOST:8200/v1/sys/$path"
+}
 
-# Process all pods - temporarily disable exit on error for this loop
-set +e
-for POD in "${PODS[@]}"; do
-    process_pod "$POD"
-    RESULT=$?
-    
-    if [[ $RESULT -eq 0 ]]; then
-        ((SUCCESS++))
-    elif [[ $RESULT -eq 1 ]]; then
-        ((SKIPPED++))
+# POSTs a JSON body that is read from stdin (keeps keys out of argv).
+bao_post() { bao "$1" -X POST -H 'Content-Type: application/json' --data-binary @-; }
+
+# ---------------------------------------------------------------------------
+# Status only
+# ---------------------------------------------------------------------------
+if [[ $MODE == status ]]; then
+  rc=0
+  printf '%s%-12s %-8s %-9s %s%s\n' "$B" POD SEALED PROGRESS VERSION "$N" >&2
+  for pod in "${PODS[@]}"; do
+    s=''
+    if start_forward "$pod" && s=$(bao seal-status 2>&1); then
+      [[ $(jq -r .sealed <<<"$s") == true ]] && rc=1
+      printf '%-12s %-8s %-9s %s\n' "$pod" "$(jq -r .sealed <<<"$s")" \
+        "$(jq -r '"\(.progress)/\(.t)"' <<<"$s")" "$(jq -r .version <<<"$s")" >&2
     else
-        ((FAILED++))
+      rc=1; printf '%-12s %sunreachable%s %s\n' "$pod" "$R" "$N" "$s" >&2
     fi
-    
-    echo >&2
-done
-set -e
-
-# Summary
-if $DRY_RUN; then
-    log_info "=== DRY-RUN Summary ==="
-else
-    log_info "=== Summary ==="
+    stop_forward
+  done
+  exit $rc
 fi
 
-echo "Total pods:     $TOTAL" >&2
-echo -e "${GREEN}Successful:${NC}     $SUCCESS" >&2
-[[ $SKIPPED -gt 0 ]] && echo -e "${YELLOW}Skipped:${NC}        $SKIPPED" >&2
-[[ $FAILED -gt 0 ]] && echo -e "${RED}Failed:${NC}         $FAILED" >&2
+# ---------------------------------------------------------------------------
+# Unseal
+# ---------------------------------------------------------------------------
+check_private() {
+  local f=$1 perms
+  [[ -f "$f" ]] || die "Not found: $f"
+  perms=$(stat -c '%a' "$f" 2>/dev/null || stat -f '%Lp' "$f")
+  if [[ $perms != 600 && $perms != 400 ]]; then
+    warn "$f has permissions $perms, setting 600"
+    chmod 600 "$f"
+  fi
+}
 
-[[ $FAILED -gt 0 ]] && exit 1
-exit 0
+# Decrypts the key file once, on first need.
+load_keys() {
+  [[ ${#KEYS[@]} -gt 0 ]] && return 0
+  check_private "$IDENTITY"
+  check_private "$KEYS_FILE"
+  info "Decrypting unseal keys (age may ask for the identity passphrase) …"
+  PLAIN=$(age --decrypt --identity "$IDENTITY" "$KEYS_FILE") || die "Decryption failed"
+  local line
+  if jq -e . >/dev/null 2>&1 <<<"$PLAIN"; then
+    if jq -e '.root_token? // empty' >/dev/null <<<"$PLAIN"; then
+      warn "The key file also contains the root token. Re-encrypt only the unseal keys:"
+      warn "  jq -r '.unseal_keys_b64[]' init.json | age -r <recipient> -o $KEYS_FILE"
+    fi
+    PLAIN=$(jq -r '.unseal_keys_b64[]' <<<"$PLAIN")
+  fi
+  while IFS= read -r line; do
+    [[ -n "${line// /}" ]] && KEYS+=("$line")
+  done <<<"$PLAIN"
+  PLAIN=''
+  [[ ${#KEYS[@]} -gt 0 ]] || die "No unseal keys found in $KEYS_FILE"
+}
+
+unseal_pod() {
+  local pod=$1 s t progress resp i err
+  s=$(bao seal-status 2>&1) || { fail "$pod: no answer: $s"; return 1; }
+  if [[ $(jq -r .sealed <<<"$s") == false ]]; then ok "$pod is already unsealed"; return 0; fi
+  t=$(jq -r .t <<<"$s"); progress=$(jq -r .progress <<<"$s")
+  load_keys
+  [[ ${#KEYS[@]} -ge $t ]] || { fail "$pod needs $t keys, the key file has ${#KEYS[@]}"; return 1; }
+  info "$pod is sealed (threshold $t) – unsealing …"
+  # An unfinished earlier attempt would reject keys it already has: start over.
+  if [[ $progress -gt 0 ]]; then
+    printf '{"reset":true}' | bao_post unseal >/dev/null || { fail "$pod: reset of the earlier attempt failed"; return 1; }
+  fi
+  for ((i = 0; i < t; i++)); do
+    if ! resp=$(printf '{"key":"%s"}' "${KEYS[$i]}" | bao_post unseal 2>/dev/null); then
+      err=$(jq -r '.errors[0]? // empty' <<<"$resp" 2>/dev/null || true)
+      fail "$pod: key $((i + 1)) rejected${err:+: $err}"
+      return 1
+    fi
+    if [[ $(jq -r .sealed <<<"$resp") == false ]]; then ok "$pod unsealed"; return 0; fi
+  done
+  fail "$pod is still sealed after $t keys"
+  return 1
+}
+
+failed=0
+for pod in "${PODS[@]}"; do
+  if start_forward "$pod"; then
+    unseal_pod "$pod" || failed=$((failed + 1))
+    stop_forward
+  else
+    failed=$((failed + 1))
+  fi
+done
+
+if [[ $failed -gt 0 ]]; then
+  fail "$failed of ${#PODS[@]} pods are not unsealed"
+  exit 1
+fi
+ok "All ${#PODS[@]} pods are unsealed"
