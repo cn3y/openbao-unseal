@@ -18,7 +18,9 @@ Unseals OpenBao pods in Kubernetes from your workstation. Each pod is reached th
 - **curl is isolated.** `~/.curlrc` is ignored (`-q`) and proxies are bypassed.
 - **Fail closed.** Profile, identity and key file must be regular files (no symlinks) owned by you
   with mode 600/400, in a directory nobody else can write to. Key files may contain only the header
-  and base64 keys without duplicates; JSON (e.g. init output with the root token) is refused.
+  and key shares without duplicates; every share is really decoded and must be canonical base64 of
+  the expected length (33 bytes). JSON (e.g. init output with the root token) is refused. This
+  cannot prove offline that a share belongs to this OpenBao – only OpenBao can.
 - **Safe order.** Validate status, check files, decrypt and validate keys, check the threshold,
   reset (only with `--reset`), unseal. An unseal attempt already in progress may be someone else's:
   it is left alone unless you ask for it, and never reset before the keys are known to be usable.
@@ -75,13 +77,36 @@ mkdir -p ~/.openbao && chmod 700 ~/.openbao
   | age -r age1… -o ~/.openbao/unseal-keys.age
 ```
 
-Already have a key file without the header? Re-encrypt it once:
+Check a key file at any time, offline and without cluster access. It is decrypted and validated
+(header, base64, share length, duplicates); only the number of keys is printed:
 
 ```bash
-{ echo '# cluster=homelab'; age -d -i ~/.age/openbao-identity.age ~/.openbao/unseal-keys.age; } \
-  | age -r age1… -o ~/.openbao/unseal-keys.age.new \
-  && mv ~/.openbao/unseal-keys.age.new ~/.openbao/unseal-keys.age
+openbao-unseal --check-keys ~/.openbao/unseal-keys.age
 ```
+
+#### Migrating an existing key file (e.g. to add the header)
+
+Run it as one block. `pipefail` makes a failed decryption abort the whole block instead of
+producing a new file with missing keys; the original stays as a backup, and the new file only
+replaces it after `--check-keys` has accepted it (needs the profile from step 3):
+
+```bash
+(
+  set -eu -o pipefail                               # works in bash and zsh
+  cd ~/.openbao
+  cp -p unseal-keys.age unseal-keys.age.bak         # keep until unsealing with the new file worked
+  { echo '# cluster=homelab'
+    age -d -i ~/.age/openbao-identity.age unseal-keys.age.bak
+  } | age -r age1… -o unseal-keys.age.new
+  chmod 600 unseal-keys.age.new
+  openbao-unseal --check-keys ~/.openbao/unseal-keys.age.new
+  mv unseal-keys.age.new unseal-keys.age
+)
+```
+
+If anything fails, the block stops: `unseal-keys.age` is untouched and a leftover
+`unseal-keys.age.new` can be deleted. Compare the number of keys `--check-keys` reports with what
+you expect (e.g. 5), and delete `unseal-keys.age.bak` only after a real unseal worked.
 
 Then remove the plaintext init file (`shred -u` on Linux; on macOS with APFS/SSD a secure overwrite is not
 guaranteed – better never write it to disk unencrypted in the first place).
@@ -111,8 +136,9 @@ chmod 600 ~/.config/openbao-unseal/default.conf
 `api_server` must equal the server of that context in your kubeconfig
 (`kubectl config view --minify --context homelab -o jsonpath='{.clusters[0].cluster.server}'`).
 Optional keys: `selector` (default `app.kubernetes.io/name=openbao,component=server`),
-`internal_svc` (default `openbao-internal`, used for `<pod>.<svc>.<ns>.svc.cluster.local`) and
-`timeout` (seconds per request, default 10).
+`internal_svc` (default `openbao-internal`, used for `<pod>.<svc>.<ns>.svc.cluster.local`),
+`timeout` (seconds per request, default 10) and `share_bytes` (decoded length of one key share,
+default 33: OpenBao splits a 32-byte key, each Shamir share adds one byte).
 
 ### 4. Install
 
@@ -135,6 +161,7 @@ openbao-unseal -p lab -s          # another cluster: ~/.config/openbao-unseal/la
 |---|---|
 | `-p`, `--profile NAME` | Profile to use (default `default`, or `OPENBAO_UNSEAL_PROFILE`) |
 | `-s`, `--status` | Only show the seal status, decrypt nothing |
+| `--check-keys FILE` | Validate a key file offline and print the number of keys; no cluster access |
 | `--reset` | Discard an unseal attempt already in progress |
 | `--audit` | Audit records to syslog via `logger` (user, host, profile, context, pod, result) |
 

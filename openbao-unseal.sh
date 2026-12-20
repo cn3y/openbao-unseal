@@ -13,6 +13,8 @@
 #   - Every API response is validated; anything unexpected is an error.
 #   - Order: validate status -> check files -> decrypt and validate keys ->
 #     check threshold -> reset (only with --reset) -> unseal.
+#   - Keys are checked offline before anything happens on the cluster: real
+#     base64 decoding, canonical encoding, share length (OpenBao: 33 bytes).
 #   - Key material never appears in argv, is never written to disk and never
 #     passes through here-strings/here-docs (bash < 5.1 backs those with temp files).
 #   - curl ignores ~/.curlrc and proxies; https only.
@@ -25,7 +27,8 @@ umask 077
 
 PROFILE="${OPENBAO_UNSEAL_PROFILE:-default}"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/openbao-unseal"
-MODE=unseal   # unseal | status
+MODE=unseal   # unseal | status | check
+CHECK_FILE=''
 RESET=false
 AUDIT=false
 AUDIT_WARNED=false
@@ -67,6 +70,10 @@ Unseals the OpenBao pods of the cluster described by the profile
 Options:
   -p, --profile NAME   Profile to use (OPENBAO_UNSEAL_PROFILE)
   -s, --status         Only show the seal status, decrypt nothing
+      --check-keys FILE
+                       Only validate a key file offline (decrypt, header, base64,
+                       share length, duplicates) and print the number of keys;
+                       no cluster access
       --reset          Discard an unseal attempt that is already in progress
       --audit          Write audit records to syslog (no key material)
   -h, --help           Show this help
@@ -80,7 +87,8 @@ Profile (key=value, no shell syntax; ~ is expanded):
   cacert_sha256=<hex>              shasum -a 256 ~/.openbao/ca.pem
   identity=~/.age/openbao-identity.age
   keys=~/.openbao/unseal-keys.age
-  # optional: selector=…, internal_svc=openbao-internal, timeout=10
+  # optional: selector=…, internal_svc=openbao-internal, timeout=10,
+  #           share_bytes=33 (decoded length of one unseal key share)
 
 Key file (age-encrypted): first line "# cluster=<name>", then one base64
 unseal key per line.
@@ -99,6 +107,7 @@ while [[ $# -gt 0 ]]; do
   case $1 in
     -p|--profile) PROFILE=${2:?}; shift 2 ;;
     -s|--status)  MODE=status; shift ;;
+    --check-keys) MODE=check; CHECK_FILE=${2:?}; shift 2 ;;
     --reset)      RESET=true; shift ;;
     --audit)      AUDIT=true; shift ;;
     -h|--help)    usage 0 ;;
@@ -140,6 +149,8 @@ check_file() {
 # ---------------------------------------------------------------------------
 CLUSTER='' CONTEXT='' API_SERVER='' NAMESPACE='' CACERT='' CACERT_SHA256='' IDENTITY='' KEYS_FILE=''
 SELECTOR='app.kubernetes.io/name=openbao,component=server' INTERNAL_SVC='openbao-internal' TIMEOUT=10
+SHARE_BYTES=33   # OpenBao: 32-byte root key, Shamir share = 32 bytes + 1 byte x-coordinate
+KEYS=() PLAIN=''
 
 PROFILE_FILE="$CONFIG_DIR/$PROFILE.conf"
 check_file "$PROFILE_FILE" private
@@ -162,6 +173,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     selector)      SELECTOR=$v ;;
     internal_svc)  INTERNAL_SVC=$v ;;
     timeout)       TIMEOUT=$v ;;
+    share_bytes)   SHARE_BYTES=$v ;;
     *)             die "$PROFILE_FILE: unknown key '$k'" ;;
   esac
 done < "$PROFILE_FILE"
@@ -169,7 +181,70 @@ for req in CLUSTER CONTEXT API_SERVER NAMESPACE CACERT CACERT_SHA256 IDENTITY KE
   [[ -n "${!req}" ]] || die "$PROFILE_FILE: '$(printf '%s' "$req" | tr 'A-Z' 'a-z')' is missing"
 done
 [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || die "$PROFILE_FILE: timeout must be a whole number"
+[[ "$SHARE_BYTES" =~ ^[0-9]+$ && $SHARE_BYTES -ge 2 ]] || die "$PROFILE_FILE: share_bytes must be a number >= 2"
 [[ "$CACERT_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "$PROFILE_FILE: cacert_sha256 must be 64 hex characters"
+
+# ---------------------------------------------------------------------------
+# Keys: decrypt once, validate, bind to the cluster
+# ---------------------------------------------------------------------------
+# A share is valid if it decodes, re-encodes to exactly the same text (canonical
+# base64) and has SHARE_BYTES bytes. Decoded bytes only travel through pipes.
+valid_share() {
+  local key=$1 len reenc
+  len=$(printf '%s' "$key" | base64 --decode 2>/dev/null | wc -c | tr -d ' ') || return 1
+  [[ "$len" == "$SHARE_BYTES" ]] || return 1
+  reenc=$(printf '%s' "$key" | base64 --decode 2>/dev/null | base64 | tr -d '\n') || return 1
+  [[ "$reenc" == "$key" ]]
+}
+
+load_keys() {
+  [[ ${#KEYS[@]} -gt 0 ]] && return 0
+  check_file "$IDENTITY" private
+  check_file "$KEYS_FILE" private
+  info "Decrypting unseal keys (age may ask for the identity passphrase) …"
+  PLAIN=$(age --decrypt --identity "$IDENTITY" "$KEYS_FILE") || die "Decryption failed"
+  if printf '%s' "$PLAIN" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    PLAIN=''
+    die "$KEYS_FILE contains JSON (e.g. the init output, possibly with the root token) – refusing.
+  Expected: first line '# cluster=$CLUSTER', then one unseal key per line."
+  fi
+  local line first=true header='' seen=' '
+  while IFS= read -r line; do
+    line=${line%$'\r'}
+    [[ -z "${line// /}" ]] && continue
+    if $first; then
+      first=false
+      [[ "$line" =~ ^#\ *cluster=([A-Za-z0-9._-]+)\ *$ ]] && { header=${BASH_REMATCH[1]}; continue; }
+    fi
+    [[ "$line" == \#* ]] && continue
+    if [[ ! "$line" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || ! valid_share "$line"; then
+      KEYS=(); PLAIN=''
+      die "$KEYS_FILE contains a line that is not a valid unseal key share (base64, $SHARE_BYTES bytes) – refusing"
+    fi
+    case $seen in *" $line "*) KEYS=(); PLAIN=''; die "$KEYS_FILE contains duplicate keys – refusing" ;; esac
+    seen="$seen$line "
+    KEYS+=("$line")
+  done < <(printf '%s\n' "$PLAIN")
+  PLAIN='' seen=''
+  if [[ "$header" != "$CLUSTER" ]]; then
+    KEYS=()
+    die "$KEYS_FILE belongs to cluster '${header:-<no header>}', profile '$PROFILE' is cluster '$CLUSTER' – refusing"
+  fi
+  [[ ${#KEYS[@]} -gt 0 ]] || die "No unseal keys found in $KEYS_FILE"
+}
+
+# ---------------------------------------------------------------------------
+# Offline key file check (no cluster access)
+# ---------------------------------------------------------------------------
+if [[ $MODE == check ]]; then
+  command -v age >/dev/null || die "age is not installed"
+  KEYS_FILE=$CHECK_FILE
+  load_keys
+  ok "$KEYS_FILE: cluster '$CLUSTER', ${#KEYS[@]} valid key shares ($SHARE_BYTES bytes each), no duplicates"
+  KEYS=()
+  audit "action=check-keys result=ok"
+  exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # Prerequisites and binding checks
@@ -206,8 +281,7 @@ done
 # ---------------------------------------------------------------------------
 # Port-forward and HTTP helpers
 # ---------------------------------------------------------------------------
-PF_PID='' PF_LOG='' HOST='' PORT='' PLAIN='' s=''
-KEYS=()
+PF_PID='' PF_LOG='' HOST='' PORT='' s=''
 
 stop_forward() {
   if [[ -n "$PF_PID" ]]; then kill "$PF_PID" 2>/dev/null || true; wait "$PF_PID" 2>/dev/null || true; fi
@@ -322,45 +396,6 @@ if [[ $MODE == status ]]; then
   audit "action=end mode=status result=$([[ $rc -eq 0 ]] && echo all-unsealed || echo not-all-unsealed)"
   exit $rc
 fi
-
-# ---------------------------------------------------------------------------
-# Keys: decrypt once, validate, bind to the cluster
-# ---------------------------------------------------------------------------
-load_keys() {
-  [[ ${#KEYS[@]} -gt 0 ]] && return 0
-  check_file "$IDENTITY" private
-  check_file "$KEYS_FILE" private
-  info "Decrypting unseal keys (age may ask for the identity passphrase) …"
-  PLAIN=$(age --decrypt --identity "$IDENTITY" "$KEYS_FILE") || die "Decryption failed"
-  if printf '%s' "$PLAIN" | jq -e 'type == "object"' >/dev/null 2>&1; then
-    PLAIN=''
-    die "$KEYS_FILE contains JSON (e.g. the init output, possibly with the root token) – refusing.
-  Expected: first line '# cluster=$CLUSTER', then one unseal key per line."
-  fi
-  local line first=true header='' seen=' '
-  while IFS= read -r line; do
-    line=${line%$'\r'}
-    [[ -z "${line// /}" ]] && continue
-    if $first; then
-      first=false
-      [[ "$line" =~ ^#\ *cluster=([A-Za-z0-9._-]+)\ *$ ]] && { header=${BASH_REMATCH[1]}; continue; }
-    fi
-    [[ "$line" == \#* ]] && continue
-    if [[ ! "$line" =~ ^[A-Za-z0-9+/]{20,}={0,2}$ ]]; then
-      KEYS=(); PLAIN=''
-      die "$KEYS_FILE contains a line that is not a base64 unseal key – refusing"
-    fi
-    case $seen in *" $line "*) KEYS=(); PLAIN=''; die "$KEYS_FILE contains duplicate keys – refusing" ;; esac
-    seen="$seen$line "
-    KEYS+=("$line")
-  done < <(printf '%s\n' "$PLAIN")
-  PLAIN='' seen=''
-  if [[ "$header" != "$CLUSTER" ]]; then
-    KEYS=()
-    die "$KEYS_FILE belongs to cluster '${header:-<no header>}', profile '$PROFILE' is cluster '$CLUSTER' – refusing"
-  fi
-  [[ ${#KEYS[@]} -gt 0 ]] || die "No unseal keys found in $KEYS_FILE"
-}
 
 # ---------------------------------------------------------------------------
 # Unseal – order (SEC-15): status, files, keys, threshold, reset, unseal
