@@ -3,12 +3,16 @@
 Unseals OpenBao pods in Kubernetes from your workstation. Each pod is reached through its own
 `kubectl port-forward`; the unseal keys are kept in an [age](https://age-encryption.org/)-encrypted file.
 
-- **TLS is verified.** curl addresses the pod by its in-cluster name (a SAN of the pod
-  certificate) and is routed to the port-forward with `--connect-to`. There is no `-k`.
-- **Keys stay off the command line.** They reach curl on stdin, so they never show up in `ps`,
-  and they are never written to disk in plaintext.
-- **No assumptions about the threshold.** It is read from `sys/seal-status`. An unfinished
-  earlier attempt is reset first.
+- **Bound to one cluster.** The kubectl context is mandatory, and TLS is verified against a pinned
+  CA file only, not the system trust store. curl addresses the pod by its in-cluster name (a SAN of
+  the pod certificate) and is routed to the port-forward with `--connect-to`.
+- **Keys stay off the command line and off the disk.** They reach curl on stdin (not in `ps`) and
+  never pass through here-strings or here-docs, which bash before 5.1 backs with temp files.
+- **curl is isolated.** `~/.curlrc` is ignored (`-q`) and proxies are bypassed.
+- **Fail closed.** Key files must be regular files (no symlinks) owned by you with mode 600/400, in a
+  directory nobody else can write to. A key file that contains the root token is refused.
+- **No assumptions about the threshold.** It is read from `sys/seal-status`. An unseal attempt that
+  is already in progress is left alone unless you pass `--reset` – it may be someone else's.
 - **One failing pod does not stop the others.** The script ends with a summary and a clear
   exit code.
 - **Decrypts only when needed.** If every pod is already unsealed, the key file is not touched.
@@ -16,8 +20,8 @@ Unseals OpenBao pods in Kubernetes from your workstation. Each pod is reached th
 ## Requirements
 
 - `kubectl` with a context that may create `pods/portforward` in the OpenBao namespace
+- The CA certificate that signed the OpenBao certificate, as a PEM file
 - `curl` (7.76 or newer), `jq`, `age`
-- The CA that signed the OpenBao certificate, in the system trust store or passed with `--cacert`
 
 Works with the bash 3.2 that ships with macOS.
 
@@ -62,7 +66,8 @@ jq -r '.unseal_keys_b64[]' openbao-init.json \
 Then remove the plaintext init file (`shred -u` on Linux; on macOS with APFS/SSD a secure overwrite is not
 guaranteed – better never write it to disk unencrypted in the first place).
 
-The script also accepts the full init JSON as the encrypted file, but warns if it contains the root token.
+The script also accepts the init JSON as the encrypted file, but only without `root_token`; a file that
+contains it is refused.
 
 ### 3. Install
 
@@ -72,34 +77,45 @@ install -m 755 openbao-unseal.sh ~/.local/bin/openbao-unseal
 
 ## Usage
 
+Set the two required values once, e.g. in your shell profile:
+
 ```bash
-openbao-unseal -s                       # status of all pods, decrypts nothing
-openbao-unseal                          # unseal every sealed pod
-openbao-unseal openbao-1                # only this pod
-openbao-unseal --cacert ~/homelab-ca.pem
+export OPENBAO_UNSEAL_CONTEXT=homelab
+export OPENBAO_UNSEAL_CACERT=~/.openbao/ca.pem
+```
+
+```bash
+openbao-unseal -s                 # status of all pods, decrypts nothing
+openbao-unseal                    # unseal every sealed pod
+openbao-unseal openbao-1          # only this pod
+openbao-unseal --audit            # also log to syslog (no key material)
+openbao-unseal --reset openbao-2  # discard an attempt in progress, then unseal
 ```
 
 | Option | Default | |
 |---|---|---|
+| `--context CTX` | required | kubectl context of the target cluster |
+| `--cacert FILE` | required | CA of the OpenBao certificate (pinned) |
 | `-s`, `--status` | | Only show the seal status |
+| `--reset` | | Discard an unseal attempt already in progress |
+| `--audit` | | Audit record to syslog via `logger` (user, host, context, pod, result) |
 | `-i`, `--identity FILE` | `~/.age/openbao-identity.age` | age identity |
 | `-k`, `--keys FILE` | `~/.openbao/unseal-keys.age` | encrypted unseal keys |
-| `--cacert FILE` | system trust store | CA of the OpenBao certificate |
 | `-n`, `--namespace NS` | `openbao` | |
 | `-t`, `--timeout SECS` | `10` | per request |
 
-Environment variables with the same meaning: `OPENBAO_UNSEAL_IDENTITY`, `OPENBAO_UNSEAL_KEYS`,
+Environment variables with the same meaning: `OPENBAO_UNSEAL_CONTEXT`, `OPENBAO_UNSEAL_IDENTITY`, `OPENBAO_UNSEAL_KEYS`,
 `OPENBAO_UNSEAL_CACERT`, `OPENBAO_UNSEAL_TIMEOUT`, `OPENBAO_NAMESPACE`, plus `OPENBAO_SELECTOR`
 (default `app.kubernetes.io/name=openbao,component=server`) and `OPENBAO_INTERNAL_SVC`
 (default `openbao-internal`, used for the pod hostnames `<pod>.<svc>.<ns>.svc.cluster.local`).
 
-Exit codes: `0` all pods unsealed, `1` at least one pod still sealed or unreachable, `2` usage or
-setup error.
+Exit codes: `0` all pods unsealed, `1` at least one pod still sealed or unreachable, `2` usage,
+setup or safety error.
 
 ### Example
 
 ```
-Context: homelab  Namespace: openbao
+Context: homelab  Namespace: openbao  CA: /Users/you/.openbao/ca.pem
 Decrypting unseal keys (age may ask for the identity passphrase) …
 ✓ openbao-0 is already unsealed
 openbao-1 is sealed (threshold 3) – unsealing …
