@@ -1,34 +1,34 @@
 #!/usr/bin/env bash
 # openbao-unseal – unseal OpenBao pods through a kubectl port-forward per pod.
 #
-# - Bound to one cluster: the kubectl context is mandatory and TLS is verified
-#   against a pinned CA file only (not the system trust store). curl talks to the
-#   pod under its in-cluster name (a SAN of the pod certificate) and is routed to
-#   the local port-forward with --connect-to.
-# - Key material never appears in argv, is never written to disk and never passes
-#   through here-strings/here-docs (bash < 5.1 backs those with temp files).
-# - curl ignores ~/.curlrc and proxies.
-# - Fail closed on unsafe key files; refuses files that contain the root token.
-# - An unseal attempt that is already in progress is only reset with --reset.
-# - Optional audit log to syslog, without key material.
+# Everything that identifies the target lives in a profile
+# (~/.config/openbao-unseal/<name>.conf): kubectl context, API server, namespace,
+# CA file with its SHA-256, age identity, key file and cluster name. The script
+# checks that they belong together before any key material is decrypted:
+#   - the context must point at the profile's API server,
+#   - the CA file must have the profile's SHA-256 (TLS trusts only this CA),
+#   - the key file must carry the header "# cluster=<name>" of the profile.
+#
+# Other guarantees:
+#   - Every API response is validated; anything unexpected is an error.
+#   - Order: validate status -> check files -> decrypt and validate keys ->
+#     check threshold -> reset (only with --reset) -> unseal.
+#   - Key material never appears in argv, is never written to disk and never
+#     passes through here-strings/here-docs (bash < 5.1 backs those with temp files).
+#   - curl ignores ~/.curlrc and proxies; https only.
+#   - Fail closed on unsafe files; key files containing the root token are refused.
+#   - --audit: syslog record for every outcome, without key material; if the
+#     first record cannot be written the script stops.
 # Runs with the bash 3.2 that ships with macOS.
 set -euo pipefail
 umask 077
 
-# ---------------------------------------------------------------------------
-# Defaults (override via environment or options)
-# ---------------------------------------------------------------------------
-CONTEXT="${OPENBAO_UNSEAL_CONTEXT:-}"
-CACERT="${OPENBAO_UNSEAL_CACERT:-}"
-NAMESPACE="${OPENBAO_NAMESPACE:-openbao}"
-SELECTOR="${OPENBAO_SELECTOR:-app.kubernetes.io/name=openbao,component=server}"
-INTERNAL_SVC="${OPENBAO_INTERNAL_SVC:-openbao-internal}"
-IDENTITY="${OPENBAO_UNSEAL_IDENTITY:-$HOME/.age/openbao-identity.age}"
-KEYS_FILE="${OPENBAO_UNSEAL_KEYS:-$HOME/.openbao/unseal-keys.age}"
-TIMEOUT="${OPENBAO_UNSEAL_TIMEOUT:-10}"
+PROFILE="${OPENBAO_UNSEAL_PROFILE:-default}"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/openbao-unseal"
 MODE=unseal   # unseal | status
 RESET=false
 AUDIT=false
+AUDIT_WARNED=false
 
 # ---------------------------------------------------------------------------
 # Output and audit
@@ -40,74 +40,159 @@ warn() { printf '%s!%s %s\n' "$Y" "$N" "$*" >&2; }
 fail() { printf '%s✗%s %s\n' "$R" "$N" "$*" >&2; }
 
 # Audit records never contain key material: only who, where, which pod, result.
+audit_write() {
+  logger -t openbao-unseal -p auth.notice -- \
+    "user=$(id -un) host=$(hostname -s) profile=$PROFILE context=${CONTEXT:-?} namespace=${NAMESPACE:-?} $*" 2>/dev/null
+}
 audit() {
   $AUDIT || return 0
-  logger -t openbao-unseal -p auth.notice -- \
-    "user=$(id -un) host=$(hostname -s) context=${CONTEXT:-?} namespace=$NAMESPACE $*" 2>/dev/null || true
+  if ! audit_write "$@"; then
+    $AUDIT_WARNED || warn "Writing the audit record failed – the audit trail is incomplete"
+    AUDIT_WARNED=true
+  fi
 }
-die() { fail "$*"; audit "result=error reason=\"$*\""; exit 2; }
+die() {
+  fail "$1"
+  audit "result=error reason=\"${1%%$'\n'*}\""
+  exit 2
+}
 
 usage() {
   cat >&2 <<'EOF'
-Usage: openbao-unseal.sh --context CTX --cacert FILE [options] [POD ...]
+Usage: openbao-unseal.sh [--profile NAME] [options] [POD ...]
 
-Unseals the given OpenBao pods (default: all pods matching the selector).
-
-Required (or via environment):
-      --context CTX    kubectl context of the target cluster   (OPENBAO_UNSEAL_CONTEXT)
-      --cacert FILE    CA that signed the OpenBao certificate   (OPENBAO_UNSEAL_CACERT)
+Unseals the OpenBao pods of the cluster described by the profile
+(~/.config/openbao-unseal/NAME.conf, default "default").
 
 Options:
+  -p, --profile NAME   Profile to use (OPENBAO_UNSEAL_PROFILE)
   -s, --status         Only show the seal status, decrypt nothing
-      --reset          Reset an unseal attempt that is already in progress
-      --audit          Write an audit record to syslog (no key material)
-  -i, --identity FILE  age identity            (OPENBAO_UNSEAL_IDENTITY, ~/.age/openbao-identity.age)
-  -k, --keys FILE      encrypted unseal keys   (OPENBAO_UNSEAL_KEYS, ~/.openbao/unseal-keys.age)
-  -n, --namespace NS   namespace               (OPENBAO_NAMESPACE, openbao)
-  -t, --timeout SECS   per-request timeout     (OPENBAO_UNSEAL_TIMEOUT, 10)
-  -h, --help           show this help
+      --reset          Discard an unseal attempt that is already in progress
+      --audit          Write audit records to syslog (no key material)
+  -h, --help           Show this help
 
-Key file: age-encrypted, one base64 unseal key per line. The JSON from
-"bao operator init" is accepted only if it does not contain the root token.
+Profile (key=value, no shell syntax; ~ is expanded):
+  cluster=homelab                  name; must match "# cluster=" in the key file
+  context=homelab                  kubectl context
+  api_server=https://192.168.20.10:6443
+  namespace=openbao
+  cacert=~/.openbao/ca.pem         CA of the OpenBao certificate
+  cacert_sha256=<hex>              shasum -a 256 ~/.openbao/ca.pem
+  identity=~/.age/openbao-identity.age
+  keys=~/.openbao/unseal-keys.age
+  # optional: selector=…, internal_svc=openbao-internal, timeout=10
 
-Exit codes: 0 all pods unsealed, 1 at least one pod still sealed or
-unreachable, 2 usage, setup or safety error.
+Key file (age-encrypted): first line "# cluster=<name>", then one base64
+unseal key per line.
+
+Exit codes: 0 all pods unsealed, 1 at least one pod still sealed,
+unreachable or answering unexpectedly, 2 usage, setup or safety error.
 EOF
   exit "${1:-0}"
 }
 
 # ---------------------------------------------------------------------------
-# Arguments and prerequisites
+# Arguments
 # ---------------------------------------------------------------------------
 PODS=()
 while [[ $# -gt 0 ]]; do
   case $1 in
-    --context)      CONTEXT=${2:?}; shift 2 ;;
-    --cacert)       CACERT=${2:?}; shift 2 ;;
-    -s|--status)    MODE=status; shift ;;
-    --reset)        RESET=true; shift ;;
-    --audit)        AUDIT=true; shift ;;
-    -i|--identity)  IDENTITY=${2:?}; shift 2 ;;
-    -k|--keys)      KEYS_FILE=${2:?}; shift 2 ;;
-    -n|--namespace) NAMESPACE=${2:?}; shift 2 ;;
-    -t|--timeout)   TIMEOUT=${2:?}; shift 2 ;;
-    -h|--help)      usage 0 ;;
-    -*)             fail "Unknown option: $1"; usage 2 ;;
-    *)              PODS+=("$1"); shift ;;
+    -p|--profile) PROFILE=${2:?}; shift 2 ;;
+    -s|--status)  MODE=status; shift ;;
+    --reset)      RESET=true; shift ;;
+    --audit)      AUDIT=true; shift ;;
+    -h|--help)    usage 0 ;;
+    -*)           fail "Unknown option: $1"; usage 2 ;;
+    *)            PODS+=("$1"); shift ;;
   esac
 done
-[[ -n "$CONTEXT" ]] || die "No kubectl context given (--context or OPENBAO_UNSEAL_CONTEXT)"
-[[ -n "$CACERT" ]]  || die "No CA file given (--cacert or OPENBAO_UNSEAL_CACERT)"
-[[ -f "$CACERT" && -r "$CACERT" ]] || die "CA file not readable: $CACERT"
-[[ "$TIMEOUT" =~ ^[0-9]+$ ]] || die "Timeout must be a whole number of seconds"
+[[ "$PROFILE" =~ ^[A-Za-z0-9._-]+$ ]] || die "Invalid profile name: $PROFILE"
+
+# ---------------------------------------------------------------------------
+# File safety (fail closed)
+# ---------------------------------------------------------------------------
+file_owner() { stat -c '%u' "$1" 2>/dev/null || stat -f '%u' "$1"; }
+file_perms() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+sha256_of()  { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | awk '{print $1}'; }
+
+# private: 600/400 required. public (CA file): must not be writable by others.
+check_file() {
+  local f=$1 kind=$2 dir perms
+  [[ -e "$f" || -L "$f" ]] || die "Not found: $f"
+  [[ ! -L "$f" ]] || die "$f is a symlink – refusing"
+  [[ -f "$f" ]]   || die "$f is not a regular file – refusing"
+  [[ $(file_owner "$f") == "$(id -u)" ]] || die "$f is not owned by $(id -un) – refusing"
+  perms=$(file_perms "$f")
+  if [[ $kind == private ]]; then
+    [[ $perms == 600 || $perms == 400 ]] || die "$f has permissions $perms, expected 600 or 400 – refusing (chmod 600 '$f')"
+  else
+    (( (8#$perms & 8#022) == 0 )) || die "$f is writable by group or others ($perms) – refusing"
+  fi
+  dir=$(dirname "$f")
+  [[ ! -L "$dir" ]] || die "$dir is a symlink – refusing"
+  [[ $(file_owner "$dir") == "$(id -u)" ]] || die "$dir is not owned by $(id -un) – refusing"
+  perms=$(file_perms "$dir")
+  (( (8#$perms & 8#022) == 0 )) || die "$dir is writable by group or others ($perms) – refusing (chmod 700 '$dir')"
+}
+
+# ---------------------------------------------------------------------------
+# Profile: parsed as key=value, never sourced
+# ---------------------------------------------------------------------------
+CLUSTER='' CONTEXT='' API_SERVER='' NAMESPACE='' CACERT='' CACERT_SHA256='' IDENTITY='' KEYS_FILE=''
+SELECTOR='app.kubernetes.io/name=openbao,component=server' INTERNAL_SVC='openbao-internal' TIMEOUT=10
+
+PROFILE_FILE="$CONFIG_DIR/$PROFILE.conf"
+check_file "$PROFILE_FILE" private
+while IFS= read -r line || [[ -n "$line" ]]; do
+  line=${line%$'\r'}
+  [[ -z "${line// /}" || "$line" == \#* ]] && continue
+  [[ "$line" == *=* ]] || die "$PROFILE_FILE: not key=value: $line"
+  k=${line%%=*}; v=${line#*=}
+  k=${k// /}; v="${v#"${v%%[! ]*}"}"; v="${v%"${v##*[! ]}"}"
+  [[ "$v" == "~/"* ]] && v="$HOME/${v#\~/}"
+  case $k in
+    cluster)       CLUSTER=$v ;;
+    context)       CONTEXT=$v ;;
+    api_server)    API_SERVER=$v ;;
+    namespace)     NAMESPACE=$v ;;
+    cacert)        CACERT=$v ;;
+    cacert_sha256) CACERT_SHA256=$(printf '%s' "$v" | tr 'A-F' 'a-f') ;;
+    identity)      IDENTITY=$v ;;
+    keys)          KEYS_FILE=$v ;;
+    selector)      SELECTOR=$v ;;
+    internal_svc)  INTERNAL_SVC=$v ;;
+    timeout)       TIMEOUT=$v ;;
+    *)             die "$PROFILE_FILE: unknown key '$k'" ;;
+  esac
+done < "$PROFILE_FILE"
+for req in CLUSTER CONTEXT API_SERVER NAMESPACE CACERT CACERT_SHA256 IDENTITY KEYS_FILE; do
+  [[ -n "${!req}" ]] || die "$PROFILE_FILE: '$(printf '%s' "$req" | tr 'A-Z' 'a-z')' is missing"
+done
+[[ "$TIMEOUT" =~ ^[0-9]+$ ]] || die "$PROFILE_FILE: timeout must be a whole number"
+[[ "$CACERT_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "$PROFILE_FILE: cacert_sha256 must be 64 hex characters"
+
+# ---------------------------------------------------------------------------
+# Prerequisites and binding checks
+# ---------------------------------------------------------------------------
 for cmd in kubectl curl jq; do command -v "$cmd" >/dev/null || die "$cmd is not installed"; done
 [[ $MODE == status ]] || command -v age >/dev/null || die "age is not installed"
-$AUDIT && { command -v logger >/dev/null || die "logger is not installed (needed for --audit)"; }
+if $AUDIT; then
+  command -v logger >/dev/null || die "logger is not installed (needed for --audit)"
+  audit_write "action=start mode=$MODE" || { AUDIT=false; die "Cannot write to syslog – refusing to run with --audit"; }
+fi
+
+check_file "$CACERT" public
+[[ $(sha256_of "$CACERT") == "$CACERT_SHA256" ]] || die "$CACERT does not match cacert_sha256 of profile '$PROFILE'"
+
+ctx_cluster=$(kubectl config view -o jsonpath="{.contexts[?(@.name==\"$CONTEXT\")].context.cluster}" 2>/dev/null || true)
+[[ -n "$ctx_cluster" ]] || die "kubectl context '$CONTEXT' not found"
+ctx_server=$(kubectl config view -o jsonpath="{.clusters[?(@.name==\"$ctx_cluster\")].cluster.server}" 2>/dev/null || true)
+[[ "$ctx_server" == "$API_SERVER" ]] || die "Context '$CONTEXT' points at '$ctx_server', profile '$PROFILE' expects '$API_SERVER'"
 
 KUBECTL=(kubectl --context "$CONTEXT" -n "$NAMESPACE")
 "${KUBECTL[@]}" get pods -l "$SELECTOR" -o name >/dev/null 2>&1 ||
   die "Cannot list pods in context '$CONTEXT', namespace '$NAMESPACE'"
-info "${B}Context:${N} $CONTEXT  ${B}Namespace:${N} $NAMESPACE  ${B}CA:${N} $CACERT"
+info "${B}Profile:${N} $PROFILE  ${B}Cluster:${N} $CLUSTER  ${B}Context:${N} $CONTEXT ($API_SERVER)  ${B}Namespace:${N} $NAMESPACE"
 
 if [[ ${#PODS[@]} -eq 0 ]]; then
   # shellcheck disable=SC2207
@@ -131,7 +216,7 @@ stop_forward() {
 }
 cleanup() { stop_forward; KEYS=(); PLAIN=''; }
 trap cleanup EXIT
-trap 'cleanup; exit 130' INT TERM
+trap 'cleanup; audit "result=aborted reason=signal"; exit 130' INT TERM
 
 # Starts a port-forward to a random local port; sets HOST and PORT.
 # (The log file holds kubectl's own output only, never key material.)
@@ -149,6 +234,7 @@ start_forward() {
   done
   if [[ -z "$PORT" ]]; then
     fail "$pod: port-forward failed: $(head -1 "$PF_LOG")"
+    audit "pod=$pod result=failed reason=port-forward"
     stop_forward
     return 1
   fi
@@ -171,6 +257,52 @@ bao_post() { bao "$1" -X POST -H 'Content-Type: application/json' --data-binary 
 # JSON field of a (non-secret) API response.
 field() { printf '%s' "$1" | jq -r "$2"; }
 
+# Seal status must be a complete, consistent object (SEC-14).
+valid_status() {
+  printf '%s' "$1" | jq -e '
+    type == "object"
+    and (.initialized | type) == "boolean"
+    and (.sealed      | type) == "boolean"
+    and (.migration   | type) == "boolean"
+    and (.type        | type) == "string"
+    and (.t | type) == "number" and (.n | type) == "number" and (.progress | type) == "number"
+    and .t == (.t | floor) and .n == (.n | floor) and .progress == (.progress | floor)
+    and .t >= 1 and .n >= .t and .progress >= 0 and .progress < .t
+  ' >/dev/null 2>&1
+}
+
+# Response of sys/unseal must at least say sealed/progress/t consistently.
+valid_unseal_response() {
+  printf '%s' "$1" | jq -e '
+    type == "object"
+    and (.sealed | type) == "boolean"
+    and (.t | type) == "number" and (.progress | type) == "number"
+    and .progress >= 0 and .progress < .t
+  ' >/dev/null 2>&1
+}
+
+# Fetches and validates the seal status of the forwarded pod into $s.
+# Returns 0 if usable, 1 otherwise (with a message).
+read_status() {
+  local pod=$1
+  s=''
+  if ! s=$(bao seal-status 2>&1); then
+    fail "$pod: no answer: ${s%%$'\n'*}"; audit "pod=$pod result=failed reason=no-answer"; return 1
+  fi
+  if ! valid_status "$s"; then
+    fail "$pod: unexpected seal-status response – refusing"; audit "pod=$pod result=failed reason=invalid-status"; return 1
+  fi
+  if [[ $(field "$s" .initialized) != true ]]; then
+    fail "$pod: OpenBao is not initialized"; audit "pod=$pod result=failed reason=not-initialized"; return 1
+  fi
+  if [[ $(field "$s" .type) != shamir ]]; then
+    fail "$pod: seal type '$(field "$s" .type)' is not supported (shamir only)"; audit "pod=$pod result=failed reason=seal-type"; return 1
+  fi
+  if [[ $(field "$s" .migration) == true ]]; then
+    fail "$pod: a seal migration is in progress – refusing"; audit "pod=$pod result=failed reason=migration"; return 1
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # Status only
 # ---------------------------------------------------------------------------
@@ -178,86 +310,88 @@ if [[ $MODE == status ]]; then
   rc=0
   printf '%s%-12s %-8s %-9s %s%s\n' "$B" POD SEALED PROGRESS VERSION "$N" >&2
   for pod in "${PODS[@]}"; do
-    s=''
-    if start_forward "$pod" && s=$(bao seal-status 2>&1); then
+    if start_forward "$pod" && read_status "$pod"; then
       [[ $(field "$s" .sealed) == true ]] && rc=1
       printf '%-12s %-8s %-9s %s\n' "$pod" "$(field "$s" .sealed)" \
-        "$(field "$s" '"\(.progress)/\(.t)"')" "$(field "$s" .version)" >&2
+        "$(field "$s" '"\(.progress)/\(.t)"')" "$(field "$s" '.version // "?"')" >&2
     else
-      rc=1; printf '%-12s %sunreachable%s %s\n' "$pod" "$R" "$N" "$s" >&2
+      rc=1; printf '%-12s %serror%s\n' "$pod" "$R" "$N" >&2
     fi
     stop_forward
   done
+  audit "action=end mode=status result=$([[ $rc -eq 0 ]] && echo all-unsealed || echo not-all-unsealed)"
   exit $rc
 fi
 
 # ---------------------------------------------------------------------------
-# Key file checks (fail closed)
+# Keys: decrypt once, validate, bind to the cluster
 # ---------------------------------------------------------------------------
-file_owner() { stat -c '%u' "$1" 2>/dev/null || stat -f '%u' "$1"; }
-file_perms() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
-
-check_private() {
-  local f=$1 dir perms
-  [[ -e "$f" || -L "$f" ]] || die "Not found: $f"
-  [[ ! -L "$f" ]] || die "$f is a symlink – refusing"
-  [[ -f "$f" ]]   || die "$f is not a regular file – refusing"
-  [[ $(file_owner "$f") == "$(id -u)" ]] || die "$f is not owned by $(id -un) – refusing"
-  perms=$(file_perms "$f")
-  [[ $perms == 600 || $perms == 400 ]] || die "$f has permissions $perms, expected 600 or 400 – refusing (chmod 600 '$f')"
-  dir=$(dirname "$f")
-  [[ ! -L "$dir" ]] || die "$dir is a symlink – refusing"
-  [[ $(file_owner "$dir") == "$(id -u)" ]] || die "$dir is not owned by $(id -un) – refusing"
-  perms=$(file_perms "$dir")
-  (( (8#$perms & 8#022) == 0 )) || die "$dir is writable by group or others ($perms) – refusing (chmod 700 '$dir')"
-}
-
-# Decrypts the key file once, on first need. Key material stays in variables and
-# pipes only; process substitution uses /dev/fd, not temp files.
 load_keys() {
   [[ ${#KEYS[@]} -gt 0 ]] && return 0
-  check_private "$IDENTITY"
-  check_private "$KEYS_FILE"
+  check_file "$IDENTITY" private
+  check_file "$KEYS_FILE" private
   info "Decrypting unseal keys (age may ask for the identity passphrase) …"
   PLAIN=$(age --decrypt --identity "$IDENTITY" "$KEYS_FILE") || die "Decryption failed"
   if printf '%s' "$PLAIN" | jq -e 'type == "object"' >/dev/null 2>&1; then
-    if printf '%s' "$PLAIN" | jq -e 'has("root_token")' >/dev/null; then
-      PLAIN=''
-      die "The key file contains the root token – refusing. Re-encrypt only the unseal keys:
-    jq -r '.unseal_keys_b64[]' init.json | age -r <recipient> -o '$KEYS_FILE'"
-    fi
-    PLAIN=$(printf '%s' "$PLAIN" | jq -r '.unseal_keys_b64[]')
+    PLAIN=''
+    die "$KEYS_FILE contains JSON (e.g. the init output, possibly with the root token) – refusing.
+  Expected: first line '# cluster=$CLUSTER', then one unseal key per line."
   fi
-  local line
+  local line first=true header='' seen=' '
   while IFS= read -r line; do
-    [[ -n "${line// /}" ]] && KEYS+=("$line")
+    line=${line%$'\r'}
+    [[ -z "${line// /}" ]] && continue
+    if $first; then
+      first=false
+      [[ "$line" =~ ^#\ *cluster=([A-Za-z0-9._-]+)\ *$ ]] && { header=${BASH_REMATCH[1]}; continue; }
+    fi
+    [[ "$line" == \#* ]] && continue
+    if [[ ! "$line" =~ ^[A-Za-z0-9+/]{20,}={0,2}$ ]]; then
+      KEYS=(); PLAIN=''
+      die "$KEYS_FILE contains a line that is not a base64 unseal key – refusing"
+    fi
+    case $seen in *" $line "*) KEYS=(); PLAIN=''; die "$KEYS_FILE contains duplicate keys – refusing" ;; esac
+    seen="$seen$line "
+    KEYS+=("$line")
   done < <(printf '%s\n' "$PLAIN")
-  PLAIN=''
+  PLAIN='' seen=''
+  if [[ "$header" != "$CLUSTER" ]]; then
+    KEYS=()
+    die "$KEYS_FILE belongs to cluster '${header:-<no header>}', profile '$PROFILE' is cluster '$CLUSTER' – refusing"
+  fi
   [[ ${#KEYS[@]} -gt 0 ]] || die "No unseal keys found in $KEYS_FILE"
 }
 
 # ---------------------------------------------------------------------------
-# Unseal
+# Unseal – order (SEC-15): status, files, keys, threshold, reset, unseal
 # ---------------------------------------------------------------------------
 unseal_pod() {
   local pod=$1 t progress resp i err
-  s=$(bao seal-status 2>&1) || { fail "$pod: no answer: $s"; return 1; }
-  if [[ $(field "$s" .sealed) == false ]]; then ok "$pod is already unsealed"; return 0; fi
+  read_status "$pod" || return 1                                     # 1. status
+  if [[ $(field "$s" .sealed) == false ]]; then
+    ok "$pod is already unsealed"; audit "pod=$pod result=already-unsealed"; return 0
+  fi
   t=$(field "$s" .t); progress=$(field "$s" .progress)
-  if [[ $progress -gt 0 ]]; then
-    if ! $RESET; then
-      fail "$pod: an unseal attempt is already in progress ($progress/$t keys) – someone else may be unsealing."
-      fail "  Not touching it. Re-run with --reset to discard that attempt."
-      audit "pod=$pod result=refused reason=attempt-in-progress progress=$progress/$t"
-      return 1
-    fi
+  if [[ $progress -gt 0 ]] && ! $RESET; then
+    fail "$pod: an unseal attempt is already in progress ($progress/$t keys) – someone else may be unsealing."
+    fail "  Not touching it. Re-run with --reset to discard that attempt."
+    audit "pod=$pod result=refused reason=attempt-in-progress progress=$progress/$t"
+    return 1
+  fi
+  load_keys                                                          # 2.+3. files, keys
+  if [[ ${#KEYS[@]} -lt $t ]]; then                                  # 4. threshold
+    fail "$pod needs $t keys, the key file has ${#KEYS[@]}"
+    audit "pod=$pod result=failed reason=too-few-keys"; return 1
+  fi
+  if [[ $progress -gt 0 ]]; then                                     # 5. reset (requested)
     warn "$pod: discarding the unseal attempt in progress ($progress/$t keys) as requested"
-    printf '{"reset":true}' | bao_post unseal >/dev/null || { fail "$pod: reset failed"; return 1; }
+    if ! resp=$(printf '{"reset":true}' | bao_post unseal 2>/dev/null) || ! valid_unseal_response "$resp" \
+       || [[ $(field "$resp" .progress) != 0 ]]; then
+      fail "$pod: reset failed"; audit "pod=$pod result=failed reason=reset"; return 1
+    fi
     audit "pod=$pod action=reset progress=$progress/$t"
   fi
-  load_keys
-  [[ ${#KEYS[@]} -ge $t ]] || { fail "$pod needs $t keys, the key file has ${#KEYS[@]}"; return 1; }
-  info "$pod is sealed (threshold $t) – unsealing …"
+  info "$pod is sealed (threshold $t) – unsealing …"                 # 6. unseal
   for ((i = 0; i < t; i++)); do
     if ! resp=$(printf '{"key":"%s"}' "${KEYS[$i]}" | bao_post unseal 2>/dev/null); then
       err=$(field "$resp" '.errors[0]? // empty' 2>/dev/null || true)
@@ -265,10 +399,19 @@ unseal_pod() {
       audit "pod=$pod result=failed reason=key-rejected"
       return 1
     fi
+    if ! valid_unseal_response "$resp"; then
+      fail "$pod: unexpected response to key $((i + 1)) – stopping"
+      audit "pod=$pod result=failed reason=invalid-unseal-response"
+      return 1
+    fi
     if [[ $(field "$resp" .sealed) == false ]]; then
-      ok "$pod unsealed"
-      audit "pod=$pod result=unsealed"
-      return 0
+      # Confirm with a fresh, validated status instead of trusting one response.
+      if read_status "$pod" && [[ $(field "$s" .sealed) == false ]]; then
+        ok "$pod unsealed"; audit "pod=$pod result=unsealed"; return 0
+      fi
+      fail "$pod: reported unsealed, but seal-status disagrees"
+      audit "pod=$pod result=failed reason=unconfirmed"
+      return 1
     fi
   done
   fail "$pod is still sealed after $t keys"
@@ -276,14 +419,12 @@ unseal_pod() {
   return 1
 }
 
-audit "action=start pods=${PODS[*]}"
 failed=0
 for pod in "${PODS[@]}"; do
   if start_forward "$pod"; then
     unseal_pod "$pod" || failed=$((failed + 1))
     stop_forward
   else
-    audit "pod=$pod result=failed reason=port-forward"
     failed=$((failed + 1))
   fi
 done
